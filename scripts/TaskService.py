@@ -24,7 +24,7 @@
 注意：
 - API使用UTC时间存储，中国时区（UTC+8）的日期在API中会显示为前一天的16:00 UTC
 - 创建任务时无法直接创建已完成的任务，需要先创建再调用complete_task方法
-- 更新任务需要先删除再重新创建
+- 更新任务用 update_task（POST /task/{id}）；放弃任务用 abandon_task（status=-1）
 
 版本: 1.0.0
 作者: 自动生成
@@ -60,9 +60,9 @@ class TaskNormalStatus(BaseModel):
 
 class TaskCompletedStatus(BaseModel):
     """任务完成状态
-    
+
     表示任务已完成。
-    
+
     属性:
         completed_at: 任务完成时间
     """
@@ -70,8 +70,21 @@ class TaskCompletedStatus(BaseModel):
     completed_at: datetime = Field(description='任务完成时间')
 
 
-type TaskStatus = Annotated[TaskNormalStatus | TaskCompletedStatus, Field(discriminator='status')]
-"""任务状态类型：NORMAL（未完成）或 COMPLETED（已完成）"""
+class TaskAbandonedStatus(BaseModel):
+    """任务放弃状态（滴答 status=-1，"不会做"）
+
+    属性:
+        abandoned_at: 放弃时间
+    """
+    status: Literal['ABANDONED'] = Field(default='ABANDONED', init=False)
+    abandoned_at: datetime = Field(description='放弃时间')
+
+
+type TaskStatus = Annotated[
+    TaskNormalStatus | TaskCompletedStatus | TaskAbandonedStatus,
+    Field(discriminator='status'),
+]
+"""任务状态类型：NORMAL（未完成）、COMPLETED（已完成）、ABANDONED（已放弃）"""
 
 
 type TaskPriority = Literal['NONE', 'LOW', 'MEDIUM', 'HIGH']
@@ -171,7 +184,7 @@ class TaskService:
     
     def list_tasks(
         self, 
-        status: list[Literal['NORMAL', 'COMPLETED']] | None = None, 
+        status: list[Literal['NORMAL', 'COMPLETED', 'ABANDONED']] | None = None,
         priority: list[TaskPriority] | None = None,
         start_date_inclusive: date | None = None, 
         end_date_inclusive: date | None = None,
@@ -181,7 +194,7 @@ class TaskService:
         支持按状态、优先级、日期范围过滤任务。
         
         Args:
-            status: 任务状态列表，可选值为'NORMAL'或'COMPLETED'
+            status: 任务状态列表，可选值为'NORMAL'、'COMPLETED'或'ABANDONED'
             priority: 任务优先级列表，可选值为'NONE'、'LOW'、'MEDIUM'、'HIGH'
             start_date_inclusive: 开始日期（包含），过滤任务开始日期大于等于此日期的任务
             end_date_inclusive: 结束日期（包含），过滤任务开始日期小于等于此日期的任务
@@ -200,7 +213,7 @@ class TaskService:
             return datetime.combine(d, time.min).astimezone().strftime('%Y-%m-%dT%H:%M:%S.%f%z')
         
         PRIORITY_MAP: dict[TaskPriority, int] = {'NONE': 0, 'LOW': 1, 'MEDIUM': 3, 'HIGH': 5}
-        STATUS_MAP = {'NORMAL': 0, 'COMPLETED': 2}
+        STATUS_MAP = {'NORMAL': 0, 'COMPLETED': 2, 'ABANDONED': -1}
         body = {}
         body['projectIds'] = [self._project_id]
         if start_date_inclusive:
@@ -290,7 +303,30 @@ class TaskService:
         """
         resp = requests.post(f'{self.DIDA_ENDPOINT}/project/{self._project_id}/task/{task_id}/complete', headers=self._headers)
         resp.raise_for_status()
-        return 
+        return
+
+    def update_task(self, task: Task) -> Task:
+        """更新任务（滴答 OpenAPI 的 POST /task/{id}）
+
+        用于修改标题、描述、日期、优先级和状态。放弃任务走 status=-1。
+        """
+        if not task.id:
+            raise ValueError('update_task requires task.id')
+        resp = requests.post(f'{self.DIDA_ENDPOINT}/task/{task.id}', headers=self._headers, json=self._task_to_dida_task(task))
+        resp.raise_for_status()
+        return self._dida_task_to_task(resp.json())
+
+    def abandon_task(self, task_id: str, reason: str | None = None) -> Task:
+        """把任务标记为放弃（status=-1，滴答的“不会做”），不删除任务。
+
+        reason 会追加到任务描述里，保留放弃原因；状态本身在滴答历史中可查。
+        """
+        task = self.get_task(task_id)
+        if reason:
+            marker = f'[ABANDONED {datetime.now().astimezone().strftime("%Y-%m-%d")}] {reason}'
+            task.description = f'{task.description.rstrip()}\n\n{marker}'.strip()
+        task.status = TaskAbandonedStatus(abandoned_at=datetime.now().astimezone(timezone.utc))
+        return self.update_task(task)
     
     def _dida_task_to_task(self, dida_task: dict[str, Any]) -> Task:
         """将滴答清单API返回的任务数据转换为Task对象
@@ -319,6 +355,12 @@ class TaskService:
             else:
                 # 如果没有完成时间，使用当前日期
                 status = TaskCompletedStatus(completed_at=datetime.now().astimezone(timezone.utc))
+        elif status_value == -1:  # Abandoned / won't do
+            abandoned_time = dida_task.get('completedTime')
+            if abandoned_time:
+                status = TaskAbandonedStatus(abandoned_at=datetime.strptime(abandoned_time, "%Y-%m-%dT%H:%M:%S.%f%z"))
+            else:
+                status = TaskAbandonedStatus(abandoned_at=datetime.now().astimezone(timezone.utc))
         else:  # Normal
             status = TaskNormalStatus()
         
@@ -384,7 +426,7 @@ class TaskService:
                 'MEDIUM': 3,
                 'HIGH': 5
             }.get(task.priority, 0),
-            'status': 2 if isinstance(task.status, TaskCompletedStatus) else 0,
+            'status': -1 if isinstance(task.status, TaskAbandonedStatus) else 2 if isinstance(task.status, TaskCompletedStatus) else 0,
         }
         
         # 添加 ID（如果存在）
@@ -405,10 +447,12 @@ class TaskService:
         # 处理分类
         dida_task['projectId'] = self._project_id
         
-        # 处理完成状态
+        # 处理完成/放弃状态
         if isinstance(task.status, TaskCompletedStatus):
             # 将日期转换为滴答清单的日期时间格式
             dida_task['completedTime'] = f"{task.status.completed_at.strftime('%Y-%m-%dT%H:%M:%S.%f%z')}"
+        elif isinstance(task.status, TaskAbandonedStatus):
+            dida_task['completedTime'] = f"{task.status.abandoned_at.strftime('%Y-%m-%dT%H:%M:%S.%f%z')}"
 
         if category := task.category:
             dida_task['columnId'] = category.id

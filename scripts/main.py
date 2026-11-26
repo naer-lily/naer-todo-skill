@@ -27,8 +27,14 @@ TaskService CLI接口 - 为LLM设计的待办任务管理工具
     
     # 完成任务
     python main.py complete <task_id>
-    
-    # 删除任务
+
+    # 放弃任务（status=-1，不会做；不删除）
+    python main.py abandon <task_id> --reason "原因"
+
+    # 查看已放弃任务
+    python main.py list-abandoned
+
+    # 删除任务（仅用于误建/测试）
     python main.py delete <task_id>
 """
 
@@ -36,9 +42,16 @@ import os
 import sys
 import argparse
 from datetime import date, datetime
+from pathlib import Path
 from typing import Optional, List
 
-from TaskService import TaskService, Task, TaskCategory, TaskCompletedStatus
+from dotenv import load_dotenv
+
+# 自动加载脚本所在目录（或上级目录）的 .env
+_env_dir = Path(__file__).resolve().parent
+load_dotenv(_env_dir / ".env")
+
+from TaskService import TaskService, Task, TaskCategory, TaskCompletedStatus, TaskAbandonedStatus
 
 def check_env_vars() -> tuple[str, str]:
     """检查环境变量，缺失时直接报错退出"""
@@ -57,7 +70,12 @@ def check_env_vars() -> tuple[str, str]:
 def format_task_for_display(task: Task) -> str:
     """将任务对象格式化为可读的字符串"""
     # 状态显示
-    status_str = "COMPLETED" if isinstance(task.status, TaskCompletedStatus) else "NORMAL"
+    if isinstance(task.status, TaskAbandonedStatus):
+        status_str = "ABANDONED"
+    elif isinstance(task.status, TaskCompletedStatus):
+        status_str = "COMPLETED"
+    else:
+        status_str = "NORMAL"
     
     # 优先级显示
     priority_map = {'NONE': '无', 'LOW': '低', 'MEDIUM': '中', 'HIGH': '高'}
@@ -79,7 +97,12 @@ def format_task_for_display(task: Task) -> str:
 def format_task_detail(task: Task) -> str:
     """将任务对象格式化为详细显示"""
     # 状态显示
-    status_str = "已完成" if isinstance(task.status, TaskCompletedStatus) else "未完成"
+    if isinstance(task.status, TaskAbandonedStatus):
+        status_str = "已放弃"
+    elif isinstance(task.status, TaskCompletedStatus):
+        status_str = "已完成"
+    else:
+        status_str = "未完成"
     
     # 优先级显示
     priority_map = {'NONE': '无', 'LOW': '低', 'MEDIUM': '中', 'HIGH': '高'}
@@ -95,6 +118,8 @@ def format_task_detail(task: Task) -> str:
     completed_time = ""
     if isinstance(task.status, TaskCompletedStatus):
         completed_time = f"\n完成时间: {task.status.completed_at.strftime('%Y-%m-%d %H:%M:%S')}"
+    elif isinstance(task.status, TaskAbandonedStatus):
+        completed_time = f"\n放弃时间: {task.status.abandoned_at.strftime('%Y-%m-%d %H:%M:%S')}"
     
     repeat_str = f"\n重复: {task.repeat_flag}" if task.repeat_flag else ""
 
@@ -238,6 +263,39 @@ def complete_task_command(service: TaskService, args):
         print(f"错误: 完成任务失败 - {e}", file=sys.stderr)
         sys.exit(1)
 
+def abandon_task_command(service: TaskService, args):
+    """处理abandon命令：标记任务为已放弃，不删除"""
+    if not args.task_id:
+        print("错误: 必须提供任务ID", file=sys.stderr)
+        sys.exit(1)
+    try:
+        task = service.abandon_task(args.task_id, reason=getattr(args, 'reason', None))
+        print(f"放弃成功: {args.task_id}")
+        print(f"标题: {task.title}")
+        print(f"状态: 已放弃")
+    except Exception as e:
+        print(f"错误: 放弃任务失败 - {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def list_abandoned_tasks_command(service: TaskService, args):
+    """列出所有已放弃任务，供复盘"""
+    try:
+        tasks = service.list_tasks(status=["ABANDONED"])
+        if not tasks:
+            print("没有找到已放弃任务")
+            return
+        print(f"找到 {len(tasks)} 个已放弃任务:")
+        print("=" * 80)
+        print("ID | 标题 | 状态 | 优先级 | 日期 | 分类 | 重复 | 描述")
+        print("-" * 80)
+        for task in tasks:
+            print(format_task_for_display(task))
+    except Exception as e:
+        print(f"错误: 获取已放弃任务失败 - {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def delete_task_command(service: TaskService, args):
     """处理delete命令"""
     if not args.task_id:
@@ -328,6 +386,14 @@ def main():
     complete_parser = subparsers.add_parser("complete", help="标记任务为已完成")
     complete_parser.add_argument("task_id", help="任务ID")
     
+    # abandon命令
+    abandon_parser = subparsers.add_parser("abandon", help="标记任务为已放弃（status=-1，不删除）")
+    abandon_parser.add_argument("task_id", help="任务ID")
+    abandon_parser.add_argument("--reason", help="放弃原因（写入任务描述，供复盘）")
+
+    # list-abandoned命令
+    subparsers.add_parser("list-abandoned", help="列出所有已放弃任务")
+
     # delete命令
     delete_parser = subparsers.add_parser("delete", help="删除任务")
     delete_parser.add_argument("task_id", help="任务ID")
@@ -357,6 +423,10 @@ def main():
             get_task_command(service, args)
         elif args.command == "complete":
             complete_task_command(service, args)
+        elif args.command == "abandon":
+            abandon_task_command(service, args)
+        elif args.command == "list-abandoned":
+            list_abandoned_tasks_command(service, args)
         elif args.command == "delete":
             delete_task_command(service, args)
         elif args.command == "categories":

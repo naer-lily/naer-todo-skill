@@ -35,7 +35,13 @@ python scripts/main.py create --title "Buy groceries" --priority MEDIUM
 # Complete a task
 python scripts/main.py complete <task_id>
 
-# Delete a task
+# Abandon a task (Dida status=-1, "won't do"; keeps the record)
+python scripts/main.py abandon <task_id> --reason "why"
+
+# List abandoned tasks for review
+python scripts/main.py list-abandoned
+
+# Delete a task (only for test/mistaken tasks; prefer abandon)
 python scripts/main.py delete <task_id>
 ```
 
@@ -80,10 +86,15 @@ python scripts/main.py create --title "Task title" [OPTIONS]
 - `--repeat`: Repeat rule in iCalendar RRULE syntax (e.g., `RRULE:FREQ=DAILY;INTERVAL=1`)
 
 ### Task Operations
+
 - **Get task details**: `python scripts/main.py get <task_id>`
 - **Complete task**: `python scripts/main.py complete <task_id>`
-- **Delete task**: `python scripts/main.py delete <task_id>`
+- **Abandon task**: `python scripts/main.py abandon <task_id> --reason "why"` — sets Dida status `-1` (“won’t do”), keeps the task in history, and appends the reason to its description.
+- **List abandoned tasks**: `python scripts/main.py list-abandoned`
+- **Delete task**: `python scripts/main.py delete <task_id>` — only for test or mistakenly created tasks; use abandon for normal cleanup.
 - **List categories**: `python scripts/main.py categories` (view only - cannot create categories)
+
+Abandoned tasks are excluded from `list-today` / `list-all` because those only query `NORMAL` (status `0`). Keep completion and abandonment separate in review statistics; do not count an abandoned task as completed.
 
 ## Category Management Notes
 
@@ -155,7 +166,7 @@ The skill requires two environment variables for backend integration:
 ### Dependencies
 Install required Python packages:
 ```bash
-pip install requests pydantic
+pip install requests pydantic python-dotenv
 ```
 
 ## Output Formats
@@ -166,7 +177,7 @@ pip install requests pydantic
 ================================================================================
 ID | 标题 | 状态 | 优先级 | 日期 | 分类 | 重复 | 描述
 --------------------------------------------------------------------------------
-task_id | Task Title | NORMAL/COMPLETED | 无/低/中/高 | YYYY-MM-DD | Category | RRULE:... | Description summary
+task_id | Task Title | NORMAL/COMPLETED/ABANDONED | 无/低/中/高 | YYYY-MM-DD | Category | RRULE:... | Description summary
 ```
 
 ### Task Detail Output
@@ -254,8 +265,10 @@ python scripts/main.py categories
 
 ### Task State Management
 - Cannot create tasks directly as completed
-- Must create task first, then call `complete` command
-- No direct task update API - delete and recreate instead
+- Create the task first, then call `complete` for done or `abandon` for “won’t do”
+- Use `abandon` for normal cleanup; `delete` is only for test or mistakenly created tasks
+- `update_task` is available in `TaskService` and updates via `POST /task/{id}`
+- Dida status values: `0` pending, `2` completed, `-1` abandoned
 
 ### Category Limitations
 - **Categories cannot be created** through this interface
